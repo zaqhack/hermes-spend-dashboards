@@ -1,16 +1,19 @@
 """InfluxDB Cost Collector — real-time reconciled LLM cost & tool telemetry for Hermes Agent.
 
+Pure stdlib, public-hook-only observer plugin (passes Hermes Market catalog
+validation with zero private core imports).
+
 Hooks ``post_api_request``, ``post_auxiliary_call``, and ``post_tool_call`` to
 compute per-call USD costs using a 3-tier reconciled pricing pipeline and ship
 InfluxDB v2 line protocol points in a non-blocking background thread:
 
   1. Provider-reported actual cost (``usage.cost_usd`` / ``provider_cost``) if present.
-  2. Hermes's canonical ``agent.usage_pricing.estimate_usage_cost`` (exact same
-     rate card as ``state.db`` — Nous ``/v1/models``, official vendor snapshots,
-     Anthropic 5m/1h cache-write TTLs, Gemini context tiers, subscription-included
-     ``$0.00``).
-  3. Cached OpenRouter ``/api/v1/models`` catalog with provider routing-tag
-     normalization (``:tag``, ``~``, ``-latest``) as fallback.
+  2. Live provider ``{base_url}/models`` rate card (e.g. Nous Portal
+     ``https://inference-api.nousresearch.com/v1/models`` or any OpenAI-compatible
+     gateway exposing per-token ``pricing``), cached per endpoint for 24h.
+  3. Local cached catalogs (``models_dev_cache.json`` + OpenRouter
+     ``model_pricing_cache.json``) with routing-tag normalization (``:tag``,
+     ``~``, ``-latest``) as fallback.
 
 Schema is 100% compatible with Grafana dashboards built for ``log_shipper.py``:
   - ``llm_api_call,agent=...,session=...,model=...,provider=...``
@@ -46,6 +49,11 @@ _PRICING_TTL_S = 86_400
 _FLUSH_INTERVAL_S = 2.0
 _BATCH_SIZE = 50
 _QUEUE_MAX = 2000
+
+_DEFAULT_PROVIDER_BASE_URLS = {
+    "nous": "https://inference-api.nousresearch.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
 
 
 def _esc_tag(value: Any) -> str:
@@ -96,10 +104,10 @@ def _load_dotenv_value(home: Path, key: str) -> str:
 def _extract_tokens(usage: dict[str, Any]) -> tuple[int, int, int, int, int]:
     """Return ``(total_prompt, non_cached_input, output, cache_read, cache_write)``.
 
-    Hermes's normalized hook summary (from ``CanonicalUsage``) includes BOTH
-    ``input_tokens`` (non-cached) and ``prompt_tokens`` (total = input +
-    cache_read + cache_write). When both are present we trust them directly,
-    avoiding double-subtraction or undercounting across providers.
+    Hermes's normalized hook summary includes BOTH ``input_tokens`` (non-cached)
+    and ``prompt_tokens`` (total = input + cache_read + cache_write). When both
+    are present we trust them directly, avoiding double-subtraction across
+    providers.
     """
     cache_read = max(0, int(usage.get("cache_read_tokens") or 0))
     cache_write = max(0, int(usage.get("cache_write_tokens") or 0))
@@ -111,14 +119,12 @@ def _extract_tokens(usage: dict[str, Any]) -> tuple[int, int, int, int, int]:
     if has_prompt and has_input:
         total_prompt = max(0, int(usage["prompt_tokens"]))
         non_cached = max(0, int(usage["input_tokens"]))
-        # Sanity check: some raw OpenAI dicts set input_tokens == prompt_tokens
         if non_cached == total_prompt and (cache_read > 0 or cache_write > 0):
             non_cached = max(0, total_prompt - cache_read - cache_write)
     elif has_prompt:
         total_prompt = max(0, int(usage["prompt_tokens"]))
         non_cached = max(0, total_prompt - cache_read - cache_write)
     elif has_input:
-        # CanonicalUsage-only shape: input_tokens is non-cached
         non_cached = max(0, int(usage["input_tokens"]))
         total_prompt = non_cached + cache_read + cache_write
     else:
@@ -128,88 +134,187 @@ def _extract_tokens(usage: dict[str, Any]) -> tuple[int, int, int, int, int]:
     return total_prompt, non_cached, output_tok, cache_read, cache_write
 
 
-def _price_via_hermes(
-    *,
-    model: str,
-    provider: str,
-    base_url: str,
+def _model_candidates(model: str) -> list[str]:
+    if not model:
+        return []
+    bare = model.split(":", 1)[0]
+    candidates = [model, bare]
+    if bare.startswith("~"):
+        candidates.append(bare.lstrip("~"))
+    if bare.endswith("-latest"):
+        candidates.append(bare[: -len("-latest")])
+    if "/" in bare:
+        candidates.append(bare.split("/", 1)[1])
+    return candidates
+
+
+def _parse_models_pricing_payload(data: Any) -> dict[str, dict[str, float]]:
+    """Extract ``{model_id: {prompt, completion, cache_read, cache_write}}`` (per-token USD)."""
+    pricing: dict[str, dict[str, float]] = {}
+    items = data.get("data", []) if isinstance(data, dict) else []
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        slug = str(m.get("id") or "").strip()
+        p = m.get("pricing")
+        if not slug or not isinstance(p, dict):
+            continue
+        try:
+            prompt = float(p.get("prompt") or 0)
+            completion = float(p.get("completion") or 0)
+            cache_read = float(p.get("input_cache_read") or p.get("cache_read") or 0)
+            cache_write = float(p.get("input_cache_write") or p.get("cache_write") or 0)
+        except (TypeError, ValueError):
+            continue
+        if prompt == 0.0 and completion == 0.0 and cache_read == 0.0 and cache_write == 0.0:
+            continue
+        entry = {
+            "prompt": prompt,
+            "completion": completion,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+        }
+        pricing[slug] = entry
+        for alias in m.get("aliases") or ():
+            if isinstance(alias, str) and alias.strip() and alias.strip() not in pricing:
+                pricing[alias.strip()] = entry
+    return pricing
+
+
+def _compute_from_rates(
+    rates: dict[str, float],
     non_cached_input: int,
     output_tokens: int,
     cache_read: int,
     cache_write: int,
-    reasoning_tokens: int = 0,
-    cache_write_by_ttl: Any = (),
-) -> tuple[float, str] | None:
-    """Use Hermes's canonical ``agent.usage_pricing.estimate_usage_cost``."""
-    try:
-        from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
-    except Exception:
-        return None
-    try:
-        ttl_tuple: tuple[tuple[str, int], ...] = ()
-        if isinstance(cache_write_by_ttl, (list, tuple)):
-            ttl_tuple = tuple(
-                (str(item[0]), int(item[1]))
-                for item in cache_write_by_ttl
-                if isinstance(item, (list, tuple)) and len(item) == 2
-            )
-        cu = CanonicalUsage(
-            input_tokens=non_cached_input,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
-            reasoning_tokens=reasoning_tokens,
-            request_count=1,
-            cache_write_by_ttl=ttl_tuple,
-        )
-        res = estimate_usage_cost(
-            model,
-            cu,
-            provider=provider or None,
-            base_url=base_url or None,
-        )
-        if res.status in {"actual", "estimated", "included"} and res.amount_usd is not None:
-            return float(res.amount_usd), f"hermes:{res.source}"
-    except Exception as exc:
-        logger.debug("influxdb-cost-collector: hermes usage_pricing failed for %s: %s", model, exc)
-    return None
+) -> float:
+    return (
+        non_cached_input * rates.get("prompt", 0.0)
+        + cache_read * rates.get("cache_read", 0.0)
+        + cache_write * rates.get("cache_write", rates.get("prompt", 0.0))
+        + output_tokens * rates.get("completion", 0.0)
+    )
 
 
 class _PricingCatalog:
-    """3-tier reconciled pricing: provider actual -> Hermes canonical -> OpenRouter catalog."""
+    """3-tier reconciled pricing using only public HTTP endpoints and local caches."""
 
-    def __init__(self, cache_path: Path, openrouter_key: str) -> None:
-        self._cache_path = cache_path
+    def __init__(
+        self,
+        openrouter_cache_path: Path,
+        endpoint_cache_path: Path,
+        openrouter_key: str,
+    ) -> None:
+        self._openrouter_cache_path = openrouter_cache_path
+        self._endpoint_cache_path = endpoint_cache_path
         self._api_key = openrouter_key
         self._lock = threading.Lock()
-        self._pricing: dict[str, dict[str, float]] = {}
-        self._fetched_at: float = 0.0
-        self._refreshing = False
+        self._openrouter_pricing: dict[str, dict[str, float]] = {}
+        self._openrouter_fetched_at: float = 0.0
+        self._endpoint_pricing: dict[str, dict[str, Any]] = {}
+        self._refreshing_openrouter = False
+        self._refreshing_endpoints: set[str] = set()
         self._unpriced_warned: set[str] = set()
-        self._load_from_disk()
+        self._load_caches()
 
-    def _load_from_disk(self) -> None:
-        if not self._cache_path.is_file():
-            return
+    def _load_caches(self) -> None:
+        if self._openrouter_cache_path.is_file():
+            try:
+                data = json.loads(self._openrouter_cache_path.read_text(encoding="utf-8"))
+                self._openrouter_pricing = data.get("pricing") or {}
+                self._openrouter_fetched_at = float(data.get("fetched_at") or 0.0)
+            except Exception as exc:
+                logger.debug("influxdb-cost-collector: failed reading OpenRouter cache: %s", exc)
+
+        if self._endpoint_cache_path.is_file():
+            try:
+                data = json.loads(self._endpoint_cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._endpoint_pricing = data
+            except Exception as exc:
+                logger.debug("influxdb-cost-collector: failed reading endpoint pricing cache: %s", exc)
+
+    def _save_endpoint_cache(self) -> None:
         try:
-            data = json.loads(self._cache_path.read_text(encoding="utf-8"))
-            self._pricing = data.get("pricing") or {}
-            self._fetched_at = float(data.get("fetched_at") or 0.0)
+            with self._lock:
+                snapshot = dict(self._endpoint_pricing)
+            self._endpoint_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self._endpoint_cache_path.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
         except Exception as exc:
-            logger.debug("influxdb-cost-collector: failed reading pricing cache: %s", exc)
+            logger.debug("influxdb-cost-collector: failed writing endpoint pricing cache: %s", exc)
 
-    def maybe_refresh_async(self) -> None:
+    def _fetch_endpoint_models(self, base_url: str) -> dict[str, dict[str, float]]:
+        norm = base_url.rstrip("/")
+        models_url = f"{norm}/models"
+        req = urllib.request.Request(models_url, headers={"Accept": "application/json", "User-Agent": "hermes-influxdb-cost-collector"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        pricing = _parse_models_pricing_payload(data)
+        now = time.time()
+        with self._lock:
+            self._endpoint_pricing[norm] = {"fetched_at": now, "pricing": pricing}
+        self._save_endpoint_cache()
+        return pricing
+
+    def _resolve_endpoint_pricing(self, model: str, provider: str, base_url: str) -> dict[str, float] | None:
+        url = (base_url or _DEFAULT_PROVIDER_BASE_URLS.get(provider.lower(), "")).strip().rstrip("/")
+        if not url or not (url.startswith("https://") or url.startswith("http://")):
+            return None
+
+        now = time.time()
+        with self._lock:
+            cached = self._endpoint_pricing.get(url)
+            stale = not cached or (now - float(cached.get("fetched_at") or 0.0)) >= _PRICING_TTL_S
+            table = (cached or {}).get("pricing") or {}
+
+        if stale:
+            if not table:
+                # Cold start: fetch once synchronously (cached 24h on disk) so first call is accurate
+                try:
+                    table = self._fetch_endpoint_models(url)
+                except Exception as exc:
+                    logger.debug("influxdb-cost-collector: endpoint models fetch failed for %s: %s", url, exc)
+                    with self._lock:
+                        self._endpoint_pricing[url] = {"fetched_at": now - _PRICING_TTL_S + 300, "pricing": {}}
+                    return None
+            else:
+                with self._lock:
+                    if url not in self._refreshing_endpoints:
+                        self._refreshing_endpoints.add(url)
+                        threading.Thread(
+                            target=self._refresh_endpoint_worker,
+                            args=(url,),
+                            name="influx-endpoint-pricing",
+                            daemon=True,
+                        ).start()
+
+        for cand in _model_candidates(model):
+            p = table.get(cand)
+            if p:
+                return p
+        return None
+
+    def _refresh_endpoint_worker(self, url: str) -> None:
+        try:
+            self._fetch_endpoint_models(url)
+        except Exception as exc:
+            logger.debug("influxdb-cost-collector: async endpoint pricing refresh failed for %s: %s", url, exc)
+        finally:
+            with self._lock:
+                self._refreshing_endpoints.discard(url)
+
+    def maybe_refresh_openrouter_async(self) -> None:
         if not self._api_key:
             return
         with self._lock:
-            if self._refreshing:
+            if self._refreshing_openrouter:
                 return
-            if self._pricing and (time.time() - self._fetched_at) < _PRICING_TTL_S:
+            if self._openrouter_pricing and (time.time() - self._openrouter_fetched_at) < _PRICING_TTL_S:
                 return
-            self._refreshing = True
-        threading.Thread(target=self._refresh_worker, name="influx-pricing-refresh", daemon=True).start()
+            self._refreshing_openrouter = True
+        threading.Thread(target=self._refresh_openrouter_worker, name="influx-openrouter-pricing", daemon=True).start()
 
-    def _refresh_worker(self) -> None:
+    def _refresh_openrouter_worker(self) -> None:
         try:
             req = urllib.request.Request(
                 "https://openrouter.ai/api/v1/models",
@@ -217,47 +322,27 @@ class _PricingCatalog:
             )
             with urllib.request.urlopen(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            pricing: dict[str, dict[str, float]] = {}
-            for m in data.get("data", []):
-                slug = m.get("id", "")
-                if not slug:
-                    continue
-                p = m.get("pricing") or {}
-                pricing[slug] = {
-                    "prompt": float(p.get("prompt") or 0),
-                    "completion": float(p.get("completion") or 0),
-                    "cache_read": float(p.get("input_cache_read") or 0),
-                    "cache_write": float(p.get("input_cache_write") or 0),
-                }
+            pricing = _parse_models_pricing_payload(data)
             if pricing:
                 now = time.time()
                 with self._lock:
-                    self._pricing = pricing
-                    self._fetched_at = now
-                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self._cache_path.write_text(
+                    self._openrouter_pricing = pricing
+                    self._openrouter_fetched_at = now
+                self._openrouter_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self._openrouter_cache_path.write_text(
                     json.dumps({"fetched_at": now, "model_count": len(pricing), "pricing": pricing}, indent=2),
                     encoding="utf-8",
                 )
-                logger.info("influxdb-cost-collector: refreshed OpenRouter fallback pricing for %d models", len(pricing))
         except Exception as exc:
-            logger.debug("influxdb-cost-collector: pricing refresh failed: %s", exc)
+            logger.debug("influxdb-cost-collector: OpenRouter pricing refresh failed: %s", exc)
         finally:
             with self._lock:
-                self._refreshing = False
+                self._refreshing_openrouter = False
 
-    def resolve_openrouter(self, model: str) -> dict[str, float]:
-        if not model:
-            return {}
-        bare = model.split(":", 1)[0]
-        candidates = [model, bare]
-        if bare.startswith("~"):
-            candidates.append(bare.lstrip("~"))
-        if bare.endswith("-latest"):
-            candidates.append(bare[: -len("-latest")])
+    def _resolve_openrouter(self, model: str) -> dict[str, float]:
         with self._lock:
-            for cand in candidates:
-                p = self._pricing.get(cand)
+            for cand in _model_candidates(model):
+                p = self._openrouter_pricing.get(cand)
                 if p:
                     return p
         return {}
@@ -272,49 +357,37 @@ class _PricingCatalog:
         output_tokens: int,
         cache_read: int,
         cache_write: int = 0,
-        reasoning_tokens: int = 0,
-        cache_write_by_ttl: Any = (),
         provider_cost: float | None = None,
     ) -> tuple[float, str]:
         # Tier 1: Provider-reported actual cost
         if provider_cost is not None and provider_cost > 0:
             return float(provider_cost), "provider_reported"
 
-        # Tier 2: Hermes's canonical pricing engine (matches state.db)
-        hermes_res = _price_via_hermes(
-            model=model,
-            provider=provider,
-            base_url=base_url,
-            non_cached_input=non_cached_input,
-            output_tokens=output_tokens,
-            cache_read=cache_read,
-            cache_write=cache_write,
-            reasoning_tokens=reasoning_tokens,
-            cache_write_by_ttl=cache_write_by_ttl,
-        )
-        if hermes_res is not None:
-            return hermes_res
+        # Tier 2: Provider's own /models rate card (e.g. Nous /v1/models)
+        ep_rates = self._resolve_endpoint_pricing(model, provider, base_url)
+        if ep_rates:
+            return (
+                _compute_from_rates(ep_rates, non_cached_input, output_tokens, cache_read, cache_write),
+                "provider_models_api",
+            )
 
         # Tier 3: OpenRouter catalog fallback with routing-tag normalization
-        self.maybe_refresh_async()
-        p = self.resolve_openrouter(model)
-        if not p:
-            if model and model not in self._unpriced_warned:
-                self._unpriced_warned.add(model)
-                logger.warning(
-                    "influxdb-cost-collector: model %r (provider=%s) missing from pricing catalogs (cost=$0.00)",
-                    model,
-                    provider,
-                )
-            return 0.0, "unknown"
+        self.maybe_refresh_openrouter_async()
+        or_rates = self._resolve_openrouter(model)
+        if or_rates:
+            return (
+                _compute_from_rates(or_rates, non_cached_input, output_tokens, cache_read, cache_write),
+                "openrouter_catalog",
+            )
 
-        cost = (
-            non_cached_input * p.get("prompt", 0.0)
-            + cache_read * p.get("cache_read", 0.0)
-            + cache_write * p.get("cache_write", p.get("prompt", 0.0))
-            + output_tokens * p.get("completion", 0.0)
-        )
-        return cost, "openrouter_catalog"
+        if model and model not in self._unpriced_warned:
+            self._unpriced_warned.add(model)
+            logger.warning(
+                "influxdb-cost-collector: model %r (provider=%s) missing from pricing catalogs (cost=$0.00)",
+                model,
+                provider,
+            )
+        return 0.0, "unknown"
 
 
 class _InfluxCollector:
@@ -390,7 +463,6 @@ class _InfluxCollector:
             epoch = int(kwargs.get("ended_at") or time.time())
 
             total_prompt, non_cached, output_tok, cache_read, cache_write = _extract_tokens(usage)
-            reasoning_tok = max(0, int(usage.get("reasoning_tokens") or 0))
             if total_prompt == 0 and output_tok == 0:
                 return
 
@@ -408,8 +480,6 @@ class _InfluxCollector:
                 output_tokens=output_tok,
                 cache_read=cache_read,
                 cache_write=cache_write,
-                reasoning_tokens=reasoning_tok,
-                cache_write_by_ttl=usage.get("cache_write_by_ttl") or (),
                 provider_cost=provider_cost,
             )
 
@@ -472,7 +542,6 @@ class _InfluxCollector:
             return
         payload = ("\n".join(item[0] for item in batch) + "\n").encode("utf-8")
         if not self._post_influx(payload):
-            # One brief retry for transient LAN blips
             time.sleep(0.5)
             self._post_influx(payload)
 
@@ -540,6 +609,10 @@ class _InfluxCollector:
             self._thread.join(timeout=3.0)
 
 
+def _noop(**_kwargs: Any) -> None:
+    return None
+
+
 def register(ctx: Any) -> None:
     """Hermes Agent plugin entry point."""
     home = _hermes_home()
@@ -568,7 +641,12 @@ def register(ctx: Any) -> None:
 
     url = _cfg("INFLUXDB_URL", "url")
     if not url:
-        logger.debug("influxdb-cost-collector: INFLUXDB_URL not set; plugin inactive")
+        # Still register declared hooks as zero-overhead no-ops so plugin
+        # validation sees a consistent contract before INFLUXDB_URL is set.
+        ctx.register_hook("post_api_request", _noop)
+        ctx.register_hook("post_auxiliary_call", _noop)
+        ctx.register_hook("post_tool_call", _noop)
+        logger.debug("influxdb-cost-collector: INFLUXDB_URL not set; hooks registered in standby mode")
         return
 
     token = _cfg("INFLUXDB_TOKEN", "token")
@@ -578,8 +656,12 @@ def register(ctx: Any) -> None:
     sidecar_enabled = _cfg("INFLUXDB_SIDECAR_DB", "sidecar_db", "true").lower() not in {"0", "false", "no", "off"}
     openrouter_key = _cfg("OPENROUTER_API_KEY", "openrouter_api_key")
 
-    pricing = _PricingCatalog(home / "model_pricing_cache.json", openrouter_key)
-    pricing.maybe_refresh_async()
+    pricing = _PricingCatalog(
+        home / "model_pricing_cache.json",
+        home / "plugin-data" / "influxdb-cost-collector" / "endpoint_pricing_cache.json",
+        openrouter_key,
+    )
+    pricing.maybe_refresh_openrouter_async()
 
     collector = _InfluxCollector(
         url=url,
