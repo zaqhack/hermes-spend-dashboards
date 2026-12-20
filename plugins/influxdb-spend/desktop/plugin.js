@@ -748,6 +748,16 @@ export default {
       render: () => jsx(InfluxGrafanaPage, { ctx })
     })
 
+    if (typeof ctx.registerSettingsPage === 'function') {
+      ctx.registerSettingsPage({
+        id: 'telemetry',
+        title: 'InfluxDB & Grafana Spend',
+        icon: 'pulse',
+        order: 25,
+        render: () => jsx(InfluxGrafanaPage, { ctx })
+      })
+    }
+
     ctx.register({
       id: 'palette-open',
       area: PALETTE_AREA,

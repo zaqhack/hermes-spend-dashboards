@@ -597,6 +597,16 @@ export default {
       render: () => jsx(CostSettingsPage, { ctx })
     })
 
+    if (typeof ctx.registerSettingsPage === 'function') {
+      ctx.registerSettingsPage({
+        id: 'preferences',
+        title: 'Session Cost Display',
+        icon: 'credit-card',
+        order: 20,
+        render: () => jsx(CostSettingsPage, { ctx })
+      })
+    }
+
     ctx.register({
       id: 'palette-open',
       area: PALETTE_AREA,
