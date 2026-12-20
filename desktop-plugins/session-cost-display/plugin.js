@@ -349,7 +349,7 @@ function SessionCostPill({ ctx, sessionId }) {
       onClick: handleClick,
       disabled: !clickable,
       className: cn(
-        'inline-flex min-w-[52px] shrink-0 items-center justify-end rounded-full border px-1.5 py-0.5',
+        'inline-flex min-w-[52px] shrink-0 items-center justify-end rounded-full border px-1.5 pt-[3px] pb-[2px]',
         'font-mono text-[0.6875rem] leading-none tabular-nums transition-all',
         clickable ? 'cursor-pointer hover:brightness-125 active:scale-[0.97]' : 'cursor-default',
         !hasCost && 'opacity-55'
