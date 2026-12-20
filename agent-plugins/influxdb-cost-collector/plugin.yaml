@@ -1,0 +1,33 @@
+name: influxdb-cost-collector
+label: InfluxDB Cost Collector
+kind: observer
+version: "1.1.0"
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+provides_hooks:
+  - post_api_request
+  - post_auxiliary_call
+  - post_tool_call
+description: "Ships real-time per-call LLM token usage, reconciled USD costs (using Hermes canonical pricing + OpenRouter fallback), and tool durations to InfluxDB v2 across every Hermes surface."
+author: zaqhack
+optional_env:
+  - name: INFLUXDB_URL
+    description: "InfluxDB v2 base URL (e.g. http://localhost:8086)"
+    prompt: "InfluxDB URL"
+    password: false
+  - name: INFLUXDB_TOKEN
+    description: "InfluxDB v2 API write token"
+    prompt: "InfluxDB Token"
+    password: true
+  - name: INFLUXDB_ORG
+    description: "InfluxDB v2 organization name"
+    prompt: "InfluxDB Org"
+    password: false
+  - name: INFLUXDB_BUCKET
+    description: "InfluxDB v2 destination bucket (default: system_metrics)"
+    prompt: "InfluxDB Bucket"
+    password: false
+  - name: INFLUXDB_AGENT_NAME
+    description: "Agent tag stamped on every point (defaults to hostname)"
+    prompt: "Agent Name"
+    password: false

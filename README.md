@@ -17,7 +17,9 @@ and the InfluxDB data pipeline that feeds them.
 
 | Dir | Item | What it is |
 |-----|------|------------|
-| `webui-grafana-proxy/` | **① WebUI popover mods** | Patches + scripts + nginx config that embed Grafana in the Hermes WebUI popover with per-session cost drill-down. |
+| `desktop-plugins/session-cost-display/` | **★ Hermes Desktop UI plugin** | Clickable settled-cost pills (`$0.40`, `$10.56`) in the Hermes Desktop Chats sidebar with time-bounded Grafana drill-down directly in the Preview Pane + 24h fleet spend view. |
+| `agent-plugins/influxdb-cost-collector/` | **★ Hermes Agent observer plugin** | Native hook plugin (`post_api_request`, `post_auxiliary_call`, `post_tool_call`) shipping real-time reconciled USD costs (Hermes canonical pricing + OpenRouter fallback) to InfluxDB v2 + sidecar DB. |
+| `webui-grafana-proxy/` | **① WebUI popover mods (legacy)** | Patches + scripts + nginx config that embed Grafana in the Hermes WebUI popover with per-session cost drill-down. |
 | `grafana/` | **② Grafana dashboard configs** | Importable dashboard JSON for the two existing dashboard "types" (per-session + fleet aggregate) + the full observability-stack doc. |
 | `data-pipeline/` | **③ Data shipping + InfluxDB** | `log_shipper.py` + `session_cost_db.py` — the cron pipeline that parses agent logs, computes per-call cost, and ships it to InfluxDB. |
 | `ripper-dashboard/` | **(bonus)** | A separate, self-contained host/service health dashboard (FastAPI + Caddy). Distinct from the spend system — see the note below. |
