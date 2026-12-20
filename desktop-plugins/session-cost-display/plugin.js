@@ -342,6 +342,13 @@ function SessionCostPill({ ctx, sessionId }) {
     info.onClick(e)
   }
 
+  const pillStyle = {
+    ...palette,
+    paddingTop: '3px',
+    paddingBottom: '2px',
+    lineHeight: 1
+  }
+
   return jsx(Tip, {
     label: tipParts.join(' · '),
     children: jsx('button', {
@@ -349,12 +356,12 @@ function SessionCostPill({ ctx, sessionId }) {
       onClick: handleClick,
       disabled: !clickable,
       className: cn(
-        'inline-flex min-w-[52px] shrink-0 items-center justify-end rounded-full border px-1.5 pt-[3px] pb-[2px]',
-        'font-mono text-[0.6875rem] leading-none tabular-nums transition-all',
+        'inline-flex min-w-[52px] shrink-0 items-center justify-end rounded-full border px-1.5',
+        'font-mono text-[0.6875rem] tabular-nums transition-all',
         clickable ? 'cursor-pointer hover:brightness-125 active:scale-[0.97]' : 'cursor-default',
         !hasCost && 'opacity-55'
       ),
-      style: palette,
+      style: pillStyle,
       'aria-label': tipParts.join(' · '),
       children: formatUsd(info.cost)
     })
