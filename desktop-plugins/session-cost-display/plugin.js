@@ -344,8 +344,8 @@ function SessionCostPill({ ctx, sessionId }) {
 
   const pillStyle = {
     ...palette,
-    paddingTop: '3px',
-    paddingBottom: '2px',
+    paddingTop: '4px',
+    paddingBottom: '1px',
     lineHeight: 1
   }
 
